@@ -1118,6 +1118,23 @@ textarea{resize:vertical;min-height:60px}
       </div>
     </div>
 
+    <!-- Claude import card -->
+    <div class="card cp" id="ci-card">
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+        <div>
+          <div style="font-size:11px;font-weight:700;color:#888;text-transform:uppercase;letter-spacing:.05em">🤖 Claude import</div>
+          <div style="font-size:11px;color:#aaa;margin-top:3px">Paste the import pack Claude gives you, check each change, then tap Apply</div>
+        </div>
+        <button class="btn btn-o btn-sm" id="ci-undo-btn" style="display:none" onclick="ciUndo()">↶ Undo last import</button>
+      </div>
+      <textarea id="ci-text" rows="4" placeholder="Paste the whole import pack here (it starts with { and ends with })" style="width:100%;box-sizing:border-box;font-size:12px;font-family:monospace;padding:8px;border:1px solid #e0e0e0;border-radius:8px"></textarea>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">
+        <button class="btn btn-p btn-sm" onclick="ciPreview()">Check changes</button>
+        <span id="ci-log" style="font-size:11px;color:#888"></span>
+      </div>
+      <div id="ci-preview" style="margin-top:10px"></div>
+    </div>
+
     <!-- pending orders card -->
     <div class="card cp">
       <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px">
@@ -1444,7 +1461,7 @@ function show(tab){
   if(tab==='summary') renderSummary();
   if(tab==='delivery'){renderRunSelector();renderDelivery();}
   if(tab==='insights') renderInsights();
-  if(tab==='orderform'){ofRenderPicker();ofLoadConfig();ofRefreshPending();scLoadConfig();}
+  if(tab==='orderform'){ofRenderPicker();ofLoadConfig();ofRefreshPending();scLoadConfig();if(typeof ciRenderLog==='function')ciRenderLog();}
   var menu=document.getElementById('topbar-actions');
   if(menu) menu.classList.remove('open');
 }
@@ -7551,6 +7568,342 @@ function renderBackorders(){
 
 /* boot */
 lkInit();
+
+
+/* ████████████████████████████████████████████████████████
+   SECTION 17 — CLAUDE IMPORT (weekly import pack)
+   Claude prepares an "import pack" (JSON text). You paste it here,
+   check every change in the preview, untick anything you don't want,
+   then tap Apply. Before applying: a backup file is downloaded and an
+   undo copy is kept in this browser.
+   Order lines made here carry src:'claude' and ck:'<date>|<cid>' so a
+   later pack for the same week updates them instead of duplicating.
+   Orders you entered yourself are never changed by a pack.
+   localStorage: om_ci_undo (last undo copy), om_ci_log (applied packs)
+   ████████████████████████████████████████████████████████ */
+var CI={UNDO_KEY:'om_ci_undo',LOG_KEY:'om_ci_log',pack:null,changes:[]};
+
+function ciNum(v){var n=parseFloat(v);return isNaN(n)?null:Math.round(n*100)/100;}
+function ciIsDate(v){return typeof v==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(v);}
+function ciE(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+
+/* parse pasted text: accepts the pack alone or with chat text around it */
+function ciParse(text){
+  text=String(text||'').trim();
+  if(!text) throw new Error('Nothing pasted yet.');
+  var a=text.indexOf('{'),b=text.lastIndexOf('}');
+  if(a<0||b<a) throw new Error('No import pack found. Copy the whole block that starts with { and ends with }.');
+  var pack;
+  try{pack=JSON.parse(text.slice(a,b+1));}
+  catch(e){throw new Error('The pack is incomplete or was changed while copying. Copy it again from the first { to the last }.');}
+  if(!pack||pack.type!=='hills-claude-pack') throw new Error('This is not a Claude import pack.');
+  if(pack.version!==1) throw new Error('This pack needs a newer version of the app.');
+  if(!pack.id) throw new Error('The pack has no ID.');
+  return pack;
+}
+
+/* build the list of changes; never touches D */
+function ciPlan(pack,data){
+  var ch=[],stockById={},custById={},refs={};
+  data.stock.forEach(function(s){stockById[s.id]=s;});
+  data.customers.forEach(function(c){custById[c.id]=c;});
+  function add(o){o.on=(o.status!=='error'&&o.status!=='warn');ch.push(o);return o;}
+  function stockName(r){if(typeof r==='number')return stockById[r]?stockById[r].name:'#'+r;return refs[r]?refs[r].name+' (new)':String(r);}
+  function custName(r){if(typeof r==='number')return custById[r]?custById[r].name:'#'+r;return refs[r]?refs[r].name+' (new)':String(r);}
+
+  /* new products */
+  (pack.stockAdd||[]).forEach(function(s){
+    var name=String(s.name||'').trim(),sell=ciNum(s.sell),cost=ciNum(s.cost);
+    var o={kind:'stockAdd',group:'New products',ref:s.ref,data:s,label:name||'(no name)',
+      detail:'Sell $'+(sell==null?'?':sell.toFixed(2))+(s.unit?' / '+s.unit:'')+' · cost $'+(cost==null?'?':cost.toFixed(2))+(s.cat?' · '+s.cat:''),status:'new'};
+    var dup=data.stock.find(function(x){return x.name.trim()===name;});
+    if(!name||sell==null||sell<=0||cost==null||cost<0){o.status='error';o.note='Name, sell price and cost are all needed.';}
+    else if(dup){o.status='error';o.note='Already in the stock list as #'+dup.id+(dup.archived?' (archived)':'')+'.';}
+    else if(!s.ref){o.status='error';o.note='Missing ref.';}
+    if(s.ref) refs[s.ref]={name:name,kind:'stock',change:o};
+    add(o);
+  });
+
+  /* new customers */
+  (pack.customersAdd||[]).forEach(function(c){
+    var name=String(c.name||'').trim();
+    var o={kind:'custAdd',group:'New customers',ref:c.ref,data:c,label:name||'(no name)',detail:'New customer',status:'new'};
+    var dup=data.customers.find(function(x){return x.name.trim().toLowerCase()===name.toLowerCase();});
+    if(!name||!c.ref){o.status='error';o.note='Name and ref are both needed.';}
+    else if(dup){o.status='error';o.note='Already a customer as #'+dup.id+'.';}
+    if(c.ref) refs[c.ref]={name:name,kind:'cust',change:o};
+    add(o);
+  });
+
+  /* price, cost, unit or category changes */
+  (pack.stockUpdate||[]).forEach(function(u){
+    var s=stockById[u.id];
+    var o={kind:'stockUpd',group:'Product changes',data:u,label:s?s.name:'#'+u.id,status:'change'};
+    if(!s){o.status='error';o.note='Product #'+u.id+' is not in the stock list.';o.detail='';add(o);return;}
+    var parts=[];
+    if(u.sell!=null&&ciNum(u.sell)!==s.sell) parts.push('sell $'+s.sell+' → $'+ciNum(u.sell));
+    if(u.cost!=null&&ciNum(u.cost)!==s.cost) parts.push('cost $'+s.cost+' → $'+ciNum(u.cost));
+    if(u.unit!=null&&String(u.unit)!==(s.unit||'')) parts.push('unit "'+(s.unit||'')+'" → "'+u.unit+'"');
+    if(u.cat!=null&&String(u.cat)!==(s.cat||'')) parts.push('category '+(s.cat||'none')+' → '+u.cat);
+    if(u.archived!=null&&!!u.archived!==!!s.archived) parts.push(u.archived?'archive':'un-archive');
+    if((u.sell!=null&&!(ciNum(u.sell)>0))||(u.cost!=null&&ciNum(u.cost)==null)){o.status='error';o.note='Price is not a valid number.';}
+    if(!parts.length){o.status='same';o.on=false;o.detail='No change';ch.push(o);return;}
+    o.detail=parts.join(' · ');
+    if(u.note) o.note=String(u.note);
+    add(o);
+  });
+
+  /* orders: one per customer per date */
+  (pack.orders||[]).forEach(function(od){
+    var cid=od.cust,cname=custName(cid),date=od.date;
+    var o={kind:'order',group:'Orders',data:od,label:cname+' · '+date,status:'new'};
+    var custOk=(typeof cid==='number'&&custById[cid])||(typeof cid==='string'&&refs[cid]&&refs[cid].kind==='cust');
+    if(!custOk){o.status='error';o.note='Customer '+cid+' not found.';o.detail='';add(o);return;}
+    if(!ciIsDate(date)){o.status='error';o.note='Date must look like 2026-12-27.';o.detail='';add(o);return;}
+    var bad=[],lines=(od.items||[]).map(function(it){
+      var okS=(typeof it.stock==='number'&&stockById[it.stock])||(typeof it.stock==='string'&&refs[it.stock]&&refs[it.stock].kind==='stock');
+      var q=ciNum(it.q);
+      if(!okS) bad.push('product '+it.stock+' not found');
+      if(!(q>0)) bad.push('quantity for '+stockName(it.stock)+' is not valid');
+      return stockName(it.stock)+' × '+(q==null?'?':q)+(it.sp!=null?' @ $'+ciNum(it.sp):'');
+    });
+    var key=date+'|'+(typeof cid==='number'?cid:'new');
+    var existing=typeof cid==='number'?data.orders.find(function(x){return x.ck===key;}):null;
+    var manual=typeof cid==='number'?data.orders.filter(function(x){return x.cid===cid&&x.date===date&&x.ck!==key;}):[];
+    if(!lines.length){
+      if(existing){o.status=existing.status==='paid'?'error':'change';o.detail='Cancel the whole order';o.note=existing.status==='paid'?'Already marked paid, so it is left as it is.':'';o.existingId=existing.id;}
+      else{o.status='same';o.on=false;o.detail='Nothing to cancel';ch.push(o);return;}
+    }else{
+      o.detail=lines.join(', ');
+      if(existing){o.status='change';o.existingId=existing.id;o.note='Updates the order made from an earlier pack ('+existing.items.length+' line'+(existing.items.length!==1?'s':'')+' now).';}
+    }
+    if(bad.length){o.status='error';o.note=bad.join('; ')+'.';}
+    else if(manual.length&&lines.length){o.status='warn';o.note='This customer already has an order you entered for '+date+' (#'+manual.map(function(m){return m.id;}).join(', #')+'). Tick only if this is extra, not a duplicate.';}
+    add(o);
+  });
+
+  /* actual weights for kg items */
+  var used={};
+  (pack.weights||[]).forEach(function(w){
+    var o={kind:'weight',group:'Weights',data:w,label:custName(w.cust)+' · '+stockName(w.stock),status:'change'};
+    var q=ciNum(w.q),target=null;
+    if(typeof w.cust==='number'&&typeof w.stock==='number'&&ciIsDate(w.date)){
+      data.orders.some(function(od){
+        if(od.cid!==w.cust||od.date!==w.date) return false;
+        return od.items.some(function(it,ii){
+          var k=od.id+':'+ii;
+          if(it.s===w.stock&&!used[k]){used[k]=1;target={oid:od.id,idx:ii,old:it.q,sp:(it.sp!=null?it.sp:(stockById[it.s]||{}).sell)};return true;}
+          return false;
+        });
+      });
+    }
+    if(!(q>0)){o.status='error';o.note='Weight is not a valid number.';o.detail='';}
+    else if(!target){o.status='error';o.note='No matching order line on '+w.date+'. Import the orders first.';o.detail='';}
+    else{o.target=target;o.detail=target.old+' → '+q+' kg'+(target.sp!=null?' · $'+(target.old*target.sp).toFixed(2)+' → $'+(q*target.sp).toFixed(2):'');}
+    add(o);
+  });
+
+  /* Product Showcase draft */
+  if(pack.showcase&&pack.showcase.items&&pack.showcase.items.length){
+    var mode=pack.showcase.mode==='replace'?'replace':'add';
+    var o={kind:'showcase',group:'Product Showcase',data:pack.showcase,label:(mode==='replace'?'Replace the showcase draft with ':'Add to the showcase draft: ')+pack.showcase.items.length+' item'+(pack.showcase.items.length!==1?'s':''),
+      detail:pack.showcase.items.map(function(i){return i.name+(i.price!=null&&i.price!==''?' $'+i.price:'');}).join(', '),status:mode==='replace'?'change':'new',
+      note:'Draft only. It goes live when you tap Publish to page.'};
+    add(o);
+  }
+  return ch;
+}
+
+/* apply the ticked changes to data (D). Returns a summary. */
+function ciApply(pack,changes,data,today){
+  var made={},sum={stockAdd:0,custAdd:0,stockUpd:0,orderNew:0,orderUpd:0,orderCancel:0,weight:0,skipped:[]};
+  function sid(r){if(typeof r==='number')return r;return made[r]||null;}
+  function cid(r){if(typeof r==='number')return r;return made[r]||null;}
+  function on(c){return c.on&&c.status!=='error'&&c.status!=='same';}
+  changes.forEach(function(c){
+    if(!on(c)) return;
+    if(c.kind==='stockAdd'){
+      var s=c.data,ns={id:data.nid++,name:String(s.name).trim(),unit:s.unit||'',cost:ciNum(s.cost),sell:ciNum(s.sell),cat:s.cat||'Others',archived:false};
+      data.stock.push(ns);made[s.ref]=ns.id;sum.stockAdd++;
+    }else if(c.kind==='custAdd'){
+      var nc={id:data.nid++,name:String(c.data.name).trim(),phone:'',address:'',notes:'Added via Claude import',joined:today};
+      data.customers.push(nc);made[c.data.ref]=nc.id;sum.custAdd++;
+    }
+  });
+  changes.forEach(function(c){
+    if(!on(c)) return;
+    if(c.kind==='stockUpd'){
+      var u=c.data,s=data.stock.find(function(x){return x.id===u.id;});if(!s)return;
+      var nSell=u.sell!=null?ciNum(u.sell):s.sell,nCost=u.cost!=null?ciNum(u.cost):s.cost;
+      if(nSell!==s.sell||nCost!==s.cost){
+        data.priceLog.push({date:today,item:s.name,oldCost:s.cost,oldSell:s.sell,newCost:nCost,newSell:nSell});
+        s.sell=nSell;s.cost=nCost;
+      }
+      if(u.unit!=null) s.unit=String(u.unit);
+      if(u.cat!=null) s.cat=String(u.cat);
+      if(u.archived!=null) s.archived=!!u.archived;
+      sum.stockUpd++;
+    }else if(c.kind==='order'){
+      var od=c.data,id=cid(od.cust);
+      if(!id){sum.skipped.push(c.label+' (customer line was not applied)');return;}
+      var key=od.date+'|'+id;
+      var ex=data.orders.find(function(x){return x.ck===key;});
+      var items=[],miss=[];
+      (od.items||[]).forEach(function(it){
+        var s=data.stock.find(function(x){return x.id===sid(it.stock);});
+        if(!s){miss.push(String(it.stock));return;}
+        var prev=ex?ex.items.find(function(p){return p.s===s.id&&!p._used;}):null;
+        if(prev) prev._used=true;
+        var line={s:s.id,q:ciNum(it.q),sp:it.sp!=null?ciNum(it.sp):s.sell,cp:s.cost};
+        if(prev&&prev.collected) line.collected=true;
+        if(prev&&prev.backorder) line.backorder=true;
+        items.push(line);
+      });
+      if(ex) ex.items.forEach(function(p){delete p._used;});
+      if(miss.length) sum.skipped.push(c.label+': '+miss.join(', ')+' (product line was not applied)');
+      if(!(od.items||[]).length){
+        if(ex&&ex.status!=='paid'){data.orders.splice(data.orders.indexOf(ex),1);sum.orderCancel++;}
+        return;
+      }
+      if(!items.length) return;
+      if(ex){ex.items=items;sum.orderUpd++;}
+      else{
+        var cust=data.customers.find(function(x){return x.id===id;})||{};
+        data.orders.push({id:data.nid++,cid:id,date:od.date,items:items,status:'unpaid',loc:cust.pickupLoc||'',src:'claude',ck:key});
+        sum.orderNew++;
+      }
+    }else if(c.kind==='weight'){
+      var w=c.data,done=false;
+      data.orders.some(function(od){
+        if(od.cid!==w.cust||od.date!==w.date) return false;
+        return od.items.some(function(it){
+          if(it.s===w.stock&&!it._w){it._w=1;it.q=ciNum(w.q);done=true;return true;}
+          return false;
+        });
+      });
+      if(done) sum.weight++; else sum.skipped.push(c.label+' (order line no longer there)');
+    }
+  });
+  data.orders.forEach(function(od){od.items.forEach(function(it){delete it._w;});});
+  return sum;
+}
+
+/* ── UI ── */
+function ciPreview(){
+  var box=document.getElementById('ci-text'),out=document.getElementById('ci-preview');
+  CI.pack=null;CI.changes=[];
+  try{CI.pack=ciParse(box.value);}
+  catch(e){out.innerHTML='<div style="color:#dc2626;font-size:13px">'+ciE(e.message)+'</div>';return;}
+  CI.changes=ciPlan(CI.pack,D);
+  ciRender();
+}
+
+function ciRender(){
+  var out=document.getElementById('ci-preview'),p=CI.pack;
+  var log=ofRead(CI.LOG_KEY)||[],prev=log.find(function(l){return l.id===p.id;});
+  var colors={new:'#16a34a',change:'#b45309',warn:'#b45309',error:'#dc2626',same:'#9ca3af'};
+  var labels={new:'New',change:'Change',warn:'Check',error:'Can\u2019t apply',same:'No change'};
+  var html='<div style="font-size:13px;font-weight:700;margin-bottom:4px">'+ciE(p.title||'Import pack')+'</div>'+
+    '<div style="font-size:11px;color:#888;margin-bottom:10px">Pack '+ciE(p.id)+(p.week?' · week of '+ciE(p.week):'')+'</div>';
+  if(prev) html+='<div style="background:#fef3c7;border:1px solid #fcd34d;border-radius:8px;padding:8px 10px;font-size:12px;margin-bottom:10px">You applied this pack on '+ciE(prev.at.slice(0,16).replace('T',' '))+'. Applying it again updates the same orders; it does not add them twice.</div>';
+  var group='';
+  CI.changes.forEach(function(c,i){
+    if(c.group!==group){group=c.group;html+='<div style="font-size:11px;font-weight:700;color:#888;text-transform:uppercase;letter-spacing:.05em;margin:12px 0 6px">'+ciE(group)+'</div>';}
+    var dis=(c.status==='error'||c.status==='same');
+    html+='<label style="display:flex;gap:8px;align-items:flex-start;padding:7px 8px;border:1px solid #f0f0f0;border-radius:8px;margin-bottom:5px;'+(dis?'opacity:.7;':'')+'">'+
+      '<input type="checkbox" '+(c.on?'checked ':'')+(dis?'disabled ':'')+'onchange="CI.changes['+i+'].on=this.checked;ciCount()" style="margin-top:3px">'+
+      '<div style="flex:1;min-width:0"><div style="font-size:13px"><span style="font-size:10px;font-weight:700;color:'+colors[c.status]+';border:1px solid '+colors[c.status]+';border-radius:99px;padding:1px 7px;margin-right:6px">'+labels[c.status]+'</span><strong>'+ciE(c.label)+'</strong></div>'+
+      (c.detail?'<div style="font-size:12px;color:#555;margin-top:2px">'+ciE(c.detail)+'</div>':'')+
+      (c.note?'<div style="font-size:11.5px;color:'+(c.status==='error'?'#dc2626':'#92400e')+';margin-top:2px">'+ciE(c.note)+'</div>':'')+
+      '</div></label>';
+  });
+  html+='<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px;border-top:1px solid #eee;padding-top:12px">'+
+    '<label style="font-size:12px;color:#555;display:flex;gap:6px;align-items:center"><input type="checkbox" id="ci-dl" checked> Download a backup file first</label>'+
+    '<button class="btn btn-p" id="ci-apply-btn" onclick="ciApplyUI()">Apply</button><span id="ci-count" style="font-size:12px;color:#555"></span></div>';
+  out.innerHTML=html;ciCount();
+}
+
+function ciCount(){
+  var n=CI.changes.filter(function(c){return c.on&&c.status!=='error'&&c.status!=='same';}).length;
+  var el=document.getElementById('ci-count');if(el) el.textContent=n+' change'+(n!==1?'s':'')+' ticked';
+  var b=document.getElementById('ci-apply-btn');if(b) b.disabled=!n;
+}
+
+function ciSnapshot(){
+  return {customers:D.customers,stock:D.stock,orders:D.orders,priceLog:D.priceLog,nid:D.nid,
+    sc:(typeof SC!=='undefined')?{items:SC.items,nid:SC.nid}:null};
+}
+
+function ciApplyUI(){
+  if(!CI.pack) return;
+  var n=CI.changes.filter(function(c){return c.on&&c.status!=='error'&&c.status!=='same';}).length;
+  if(!n) return;
+  if(!confirm('Apply '+n+' change'+(n!==1?'s':'')+' from "'+(CI.pack.title||CI.pack.id)+'"?')) return;
+  var dl=document.getElementById('ci-dl');
+  if(dl&&dl.checked&&typeof exportJSON==='function') exportJSON();
+  var snap=JSON.stringify({packId:CI.pack.id,title:CI.pack.title||'',at:new Date().toISOString(),data:ciSnapshot()});
+  var undoSaved=true;
+  try{localStorage.setItem(CI.UNDO_KEY,snap);}catch(e){undoSaved=false;}
+  if(!undoSaved&&!(dl&&dl.checked)){alert('This browser has no room for an undo copy. Tick "Download a backup file first" and try again.');return;}
+  var today=new Date().toISOString().split('T')[0];
+  var sum=ciApply(CI.pack,CI.changes,D,today);
+  /* showcase draft */
+  var sc=CI.changes.find(function(c){return c.kind==='showcase'&&c.on;});
+  if(sc&&typeof SC!=='undefined'){
+    if(typeof scLoadConfig==='function') scLoadConfig();
+    var items=sc.data.items.map(function(i){return{id:SC.nid++,name:String(i.name||''),price:i.price==null?'':i.price,unit:i.unit||'',desc:i.desc||'',photos:[]};});
+    SC.items=sc.data.mode==='replace'?items:SC.items.concat(items);
+    if(typeof scSaveDraft==='function') scSaveDraft();
+    if(typeof scRenderList==='function') scRenderList();
+    if(typeof scUpdateBadge==='function') scUpdateBadge();
+  }
+  saveData();
+  var log=ofRead(CI.LOG_KEY)||[];
+  log.unshift({id:CI.pack.id,title:CI.pack.title||'',at:new Date().toISOString(),sum:sum});
+  ofSave(CI.LOG_KEY,log.slice(0,30));
+  ['renderDash','renderIntM','renderInt','renderStk','renderCusts','renderSummary'].forEach(function(f){try{if(typeof window[f]==='function') window[f]();}catch(e){}});
+  var parts=[];
+  if(sum.stockAdd) parts.push(sum.stockAdd+' new product'+(sum.stockAdd!==1?'s':''));
+  if(sum.stockUpd) parts.push(sum.stockUpd+' product change'+(sum.stockUpd!==1?'s':''));
+  if(sum.custAdd) parts.push(sum.custAdd+' new customer'+(sum.custAdd!==1?'s':''));
+  if(sum.orderNew) parts.push(sum.orderNew+' new order'+(sum.orderNew!==1?'s':''));
+  if(sum.orderUpd) parts.push(sum.orderUpd+' order'+(sum.orderUpd!==1?'s':'')+' updated');
+  if(sum.orderCancel) parts.push(sum.orderCancel+' order'+(sum.orderCancel!==1?'s':'')+' cancelled');
+  if(sum.weight) parts.push(sum.weight+' weight'+(sum.weight!==1?'s':''));
+  if(sc) parts.push('showcase draft updated');
+  document.getElementById('ci-preview').innerHTML='<div style="font-size:13px;color:#16a34a;font-weight:600">\u2713 Applied: '+ciE(parts.join(', ')||'nothing')+'</div>'+
+    (sum.skipped.length?'<div style="font-size:12px;color:#dc2626;margin-top:6px">Not applied: '+ciE(sum.skipped.join('; '))+'</div>':'')+
+    (undoSaved?'':'<div style="font-size:12px;color:#92400e;margin-top:6px">No undo copy fitted in this browser; use the downloaded backup file if you need to go back.</div>');
+  document.getElementById('ci-text').value='';
+  CI.pack=null;CI.changes=[];
+  ciRenderLog();
+  toast('\u2713 Claude import applied');
+}
+
+function ciUndo(){
+  var raw=localStorage.getItem(CI.UNDO_KEY);
+  if(!raw){alert('There is no import to undo.');return;}
+  var u;try{u=JSON.parse(raw);}catch(e){alert('The undo copy is damaged. Use the downloaded backup file instead.');return;}
+  if(!confirm('Undo the last import ("'+(u.title||u.packId)+'", '+u.at.slice(0,16).replace('T',' ')+')?\n\nAnything you changed in the app since then will also be lost.')) return;
+  D.customers=u.data.customers;D.stock=u.data.stock;D.orders=u.data.orders;D.priceLog=u.data.priceLog;D.nid=u.data.nid;
+  if(u.data.sc&&typeof SC!=='undefined'){SC.items=u.data.sc.items;SC.nid=u.data.sc.nid;if(typeof scSaveDraft==='function')scSaveDraft();if(typeof scRenderList==='function')scRenderList();}
+  saveData();
+  localStorage.removeItem(CI.UNDO_KEY);
+  var log=ofRead(CI.LOG_KEY)||[];
+  if(log.length&&log[0].id===u.packId) log.shift();
+  ofSave(CI.LOG_KEY,log);
+  ['renderDash','renderIntM','renderInt','renderStk','renderCusts','renderSummary'].forEach(function(f){try{if(typeof window[f]==='function') window[f]();}catch(e){}});
+  ciRenderLog();
+  toast('\u21b6 Last import undone');
+}
+
+function ciRenderLog(){
+  var el=document.getElementById('ci-log');if(!el) return;
+  var log=ofRead(CI.LOG_KEY)||[];
+  var hasUndo=!!localStorage.getItem(CI.UNDO_KEY);
+  var ub=document.getElementById('ci-undo-btn');if(ub) ub.style.display=hasUndo?'inline-flex':'none';
+  el.innerHTML=log.length?'Recent: '+log.slice(0,3).map(function(l){return ciE(l.title||l.id)+' ('+ciE(l.at.slice(0,10))+')';}).join(' · '):'';
+}
 
 </script>
 </body>
