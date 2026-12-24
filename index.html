@@ -1134,7 +1134,9 @@ textarea{resize:vertical;min-height:60px}
         </div>
         <button class="btn btn-o btn-sm" id="ci-undo-btn" style="display:none" onclick="ciUndo()">↶ Undo last import</button>
       </div>
-      <textarea id="ci-text" rows="4" placeholder="Paste the whole import pack here (it starts with { and ends with })" style="width:100%;box-sizing:border-box;font-size:12px;font-family:monospace;padding:8px;border:1px solid #e0e0e0;border-radius:8px"></textarea>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px"><div style="font-size:12px;font-weight:600;color:#555">📥 Waiting in your Drive inbox</div><button class="btn btn-o btn-sm" onclick="ciCheckInbox(false)">↻ Check inbox</button></div>
+      <div id="ci-inbox" style="margin-bottom:10px"><div style="font-size:12px;color:#888">Tap Check inbox to look for packs.</div></div>
+      <textarea id="ci-text" oninput="CI.inboxFileId=null" rows="4" placeholder="Paste the whole import pack here (it starts with { and ends with })" style="width:100%;box-sizing:border-box;font-size:12px;font-family:monospace;padding:8px;border:1px solid #e0e0e0;border-radius:8px"></textarea>
       <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">
         <button class="btn btn-p btn-sm" onclick="ciPreview()">Check changes</button>
         <span id="ci-log" style="font-size:11px;color:#888"></span>
@@ -1468,7 +1470,7 @@ function show(tab){
   if(tab==='summary') renderSummary();
   if(tab==='delivery'){renderRunSelector();renderDelivery();}
   if(tab==='insights') renderInsights();
-  if(tab==='orderform'){ofRenderPicker();ofLoadConfig();ofRefreshPending();scLoadConfig();if(typeof ciRenderLog==='function')ciRenderLog();}
+  if(tab==='orderform'){ofRenderPicker();ofLoadConfig();ofRefreshPending();scLoadConfig();if(typeof ciRenderLog==='function')ciRenderLog();if(typeof ciCheckInbox==='function')ciCheckInbox(true);}
   var menu=document.getElementById('topbar-actions');
   if(menu) menu.classList.remove('open');
 }
@@ -7681,7 +7683,7 @@ function ciPlan(pack,data){
       if(existing){o.status=existing.status==='paid'?'error':'change';o.detail='Cancel the whole order';o.note=existing.status==='paid'?'Already marked paid, so it is left as it is.':'';o.existingId=existing.id;}
       else{o.status='same';o.on=false;o.detail='Nothing to cancel';ch.push(o);return;}
     }else{
-      o.detail=lines.join(', ');
+      o.detail=lines.join(', ')+(od.loc?' · pickup '+od.loc:'');
       if(existing){o.status='change';o.existingId=existing.id;o.note='Updates the order made from an earlier pack ('+existing.items.length+' line'+(existing.items.length!==1?'s':'')+' now).';}
     }
     if(bad.length){o.status='error';o.note=bad.join('; ')+'.';}
@@ -7773,10 +7775,10 @@ function ciApply(pack,changes,data,today){
         return;
       }
       if(!items.length) return;
-      if(ex){ex.items=items;sum.orderUpd++;}
+      if(ex){ex.items=items;if(od.loc!=null&&od.loc!=='') ex.loc=String(od.loc);sum.orderUpd++;}
       else{
         var cust=data.customers.find(function(x){return x.id===id;})||{};
-        data.orders.push({id:data.nid++,cid:id,date:od.date,items:items,status:'unpaid',loc:cust.pickupLoc||'',src:'claude',ck:key});
+        data.orders.push({id:data.nid++,cid:id,date:od.date,items:items,status:'unpaid',loc:(od.loc!=null&&od.loc!=='')?String(od.loc):(cust.pickupLoc||''),src:'claude',ck:key});
         sum.orderNew++;
       }
     }else if(c.kind==='weight'){
@@ -7884,6 +7886,8 @@ function ciApplyUI(){
   document.getElementById('ci-text').value='';
   CI.pack=null;CI.changes=[];
   ciRenderLog();
+  if(CI.inboxFileId){var fid=CI.inboxFileId;CI.inboxFileId=null;ciMarkPack(fid,false,function(){ciCheckInbox(true);});}
+  if(typeof ciSnapSchedule==='function') ciSnapSchedule();
   toast('\u2713 Claude import applied');
 }
 
@@ -7910,6 +7914,143 @@ function ciRenderLog(){
   var hasUndo=!!localStorage.getItem(CI.UNDO_KEY);
   var ub=document.getElementById('ci-undo-btn');if(ub) ub.style.display=hasUndo?'inline-flex':'none';
   el.innerHTML=log.length?'Recent: '+log.slice(0,3).map(function(l){return ciE(l.title||l.id)+' ('+ciE(l.at.slice(0,10))+')';}).join(' · '):'';
+}
+
+
+/* ── CLAUDE DRIVE LINK (Phase 2) ──
+   1. Snapshot: after each Drive save, the app writes a copy of its data
+      (no phone numbers or addresses) to a private Drive folder
+      "Hills Sweets Claude data", so Claude can read the current
+      stock, customers and recent orders.
+   2. Inbox: Claude saves import packs in the private folder
+      "Hills Sweets Claude inbox". The Apps Script actions getinbox /
+      markpack (admin secret required) list them here; nothing applies
+      until you check the preview and tap Apply.
+   localStorage: om_ci_folder, om_ci_snapfile */
+var CID={FOLDER_KEY:'om_ci_folder',SNAP_KEY:'om_ci_snapfile',FOLDER_NAME:'Hills Sweets Claude data',SNAP_NAME:'hills-om-snapshot.txt',timer:null,busy:false};
+
+function ciSnapPayload(){
+  var cutoff=new Date(Date.now()-120*864e5).toISOString().split('T')[0];
+  return {
+    type:'hills-om-snapshot',version:1,exported:new Date().toISOString(),nid:D.nid,
+    pickupLocs:(typeof getPickupLocs==='function')?getPickupLocs():[],
+    stock:D.stock.map(function(s){return{id:s.id,name:s.name,unit:s.unit||'',sell:s.sell,cost:s.cost,cat:s.cat||'',archived:!!s.archived};}),
+    customers:D.customers.map(function(c){return{id:c.id,name:c.name,pickupLoc:c.pickupLoc||'',joined:c.joined||''};}),
+    orders:D.orders.filter(function(o){return (o.date||'')>=cutoff;}).map(function(o){
+      return{id:o.id,cid:o.cid,date:o.date,status:o.status,loc:o.loc||'',src:o.src||'',ck:o.ck||'',
+        items:o.items.map(function(i){return{s:i.s,q:i.q,sp:i.sp,collected:!!i.collected};})};
+    }),
+    appliedPacks:(ofRead(CI.LOG_KEY)||[]).map(function(l){return{id:l.id,at:l.at};})
+  };
+}
+
+function ciSnapSchedule(){
+  if(CID.timer) clearTimeout(CID.timer);
+  CID.timer=setTimeout(ciSnapWrite,4000);
+}
+
+function ciDriveReq(method,url,body,ctype){
+  var h={Authorization:'Bearer '+GD.accessToken};
+  if(ctype) h['Content-Type']=ctype;
+  return fetch(url,{method:method,headers:h,body:body});
+}
+
+function ciEnsureFolder(cb){
+  var id=localStorage.getItem(CID.FOLDER_KEY);
+  if(id){cb(id);return;}
+  ciDriveReq('POST','https://www.googleapis.com/drive/v3/files?fields=id',
+    JSON.stringify({name:CID.FOLDER_NAME,mimeType:'application/vnd.google-apps.folder'}),'application/json')
+  .then(function(r){return r.ok?r.json():null;})
+  .then(function(f){if(f&&f.id){localStorage.setItem(CID.FOLDER_KEY,f.id);cb(f.id);}else cb(null);})
+  .catch(function(){cb(null);});
+}
+
+function ciSnapWrite(retried){
+  CID.timer=null;
+  if(!GD.accessToken||CID.busy) return;
+  CID.busy=true;
+  ciEnsureFolder(function(folderId){
+    if(!folderId){CID.busy=false;return;}
+    var text=JSON.stringify(ciSnapPayload());
+    var fileId=localStorage.getItem(CID.SNAP_KEY);
+    var boundary='ci_snap_'+Date.now();
+    var meta=fileId?{}:{name:CID.SNAP_NAME,parents:[folderId],mimeType:'text/plain'};
+    var body='--'+boundary+'\r\nContent-Type: application/json\r\n\r\n'+JSON.stringify(meta)+'\r\n--'+boundary+
+      '\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n'+text+'\r\n--'+boundary+'--';
+    var url=fileId?'https://www.googleapis.com/upload/drive/v3/files/'+fileId+'?uploadType=multipart&fields=id'
+                  :'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id';
+    ciDriveReq(fileId?'PATCH':'POST',url,body,'multipart/related; boundary='+boundary)
+    .then(function(r){
+      CID.busy=false;
+      if(r.status===404&&!retried){
+        /* file or folder was removed in Drive: start again once */
+        localStorage.removeItem(CID.SNAP_KEY);localStorage.removeItem(CID.FOLDER_KEY);
+        ciSnapWrite(true);return null;
+      }
+      return r.ok?r.json():null;
+    })
+    .then(function(f){if(f&&f.id) localStorage.setItem(CID.SNAP_KEY,f.id);})
+    .catch(function(){CID.busy=false;});
+  });
+}
+
+/* write the snapshot after every Drive save, and when Drive connects */
+(function(){
+  if(typeof gdAutoSave==='function'){var a=gdAutoSave;gdAutoSave=function(){var r=a.apply(this,arguments);ciSnapSchedule();return r;};}
+  if(typeof gdSave==='function'){var b=gdSave;gdSave=function(){var r=b.apply(this,arguments);ciSnapSchedule();return r;};}
+  if(typeof gdShowConnected==='function'){var c=gdShowConnected;gdShowConnected=function(){var r=c.apply(this,arguments);ciSnapSchedule();return r;};}
+  if(typeof lkUnlock==='function'){var u=lkUnlock;lkUnlock=function(){var r=u.apply(this,arguments);setTimeout(function(){ciCheckInbox(true);},2000);return r;};}
+})();
+
+/* ── inbox ── */
+function ciCheckInbox(quiet){
+  var el=document.getElementById('ci-inbox');
+  if(quiet&&!localStorage.getItem('om_admin_secret')) return;
+  if(typeof OF==='undefined'||!OF.SCRIPT_URL) return;
+  if(el&&!quiet) el.innerHTML='<div style="font-size:12px;color:#888">Checking the inbox\u2026</div>';
+  fetch(OF.SCRIPT_URL+'?action=getinbox&secret='+encodeURIComponent(omAdminSecret()))
+    .then(function(r){return r.json();})
+    .then(function(resp){
+      if(resp&&resp.status==='error'&&resp.message==='Unauthorised'){omAuthFail();CI.inbox=[];ciRenderInbox('The admin secret was rejected.');return;}
+      if(!resp||resp.status!=='ok'||!Array.isArray(resp.packs)){CI.inbox=[];ciRenderInbox(quiet?'':'The inbox isn\u2019t set up yet. Add the Claude inbox change to Apps Script, then try again.');return;}
+      CI.inbox=resp.packs;ciRenderInbox('');
+      if(CI.inbox.length) toast('\ud83d\udce5 '+CI.inbox.length+' Claude pack'+(CI.inbox.length!==1?'s':'')+' waiting in the Order Form tab');
+    })
+    .catch(function(){CI.inbox=[];ciRenderInbox(quiet?'':'Couldn\u2019t reach the inbox. Check your connection and try again.');});
+}
+
+function ciRenderInbox(msg){
+  var el=document.getElementById('ci-inbox');if(!el) return;
+  var list=CI.inbox||[];
+  if(!list.length){el.innerHTML=msg?'<div style="font-size:12px;color:#92400e">'+ciE(msg)+'</div>':'<div style="font-size:12px;color:#888">No packs waiting.</div>';return;}
+  el.innerHTML=list.map(function(p,i){
+    var t=p.name,id='';
+    try{var j=ciParse(p.text);t=j.title||t;id=j.id;}catch(e){}
+    return '<div class="ci-row" style="align-items:center;margin-bottom:6px">'+
+      '<div><div style="font-size:13px;font-weight:600">'+ciE(t)+'</div><div style="font-size:11px;color:#888">'+ciE(id||p.name)+' \u00b7 '+ciE((p.created||'').slice(0,16).replace('T',' '))+'</div></div>'+
+      '<button class="btn btn-p btn-sm" onclick="ciReviewInbox('+i+')">Review</button>'+
+      '<button class="btn btn-o btn-sm" onclick="ciDiscardInbox('+i+')">Discard</button></div>';
+  }).join('');
+}
+
+function ciReviewInbox(i){
+  var p=(CI.inbox||[])[i];if(!p) return;
+  document.getElementById('ci-text').value=p.text;
+  ciPreview();
+  CI.inboxFileId=p.fileId;
+  var pv=document.getElementById('ci-preview');if(pv&&pv.scrollIntoView) pv.scrollIntoView({behavior:'smooth',block:'start'});
+}
+
+function ciMarkPack(fileId,discard,cb){
+  fetch(OF.SCRIPT_URL+'?action=markpack&secret='+encodeURIComponent(omAdminSecret())+'&id='+encodeURIComponent(fileId)+(discard?'&discard=1':''))
+    .then(function(r){return r.json();}).then(function(resp){if(cb)cb(resp&&resp.status==='ok');})
+    .catch(function(){if(cb)cb(false);});
+}
+
+function ciDiscardInbox(i){
+  var p=(CI.inbox||[])[i];if(!p) return;
+  if(!confirm('Discard this pack without applying it? It moves to the Discarded folder in Drive.')) return;
+  ciMarkPack(p.fileId,true,function(ok){toast(ok?'Pack discarded':'Couldn\u2019t move the pack. Try again.');ciCheckInbox(false);});
 }
 
 </script>
